@@ -12,7 +12,14 @@ import {
 } from './data/gameData';
 import { compressImageFile } from './utils/imageUtils';
 import { renderFormattedText } from './utils/textUtils';
-import { getLevelForXp, getMostRecentMonday7am, getActiveCycleSubmissions } from './utils/gameUtils';
+import {
+  getLevelForXp,
+  getMostRecentMonday7am,
+  getActiveCycleSubmissions,
+  resolveSupersededRejections,
+  getSquadTeammatesFromSubmission,
+  getBlockedTeammateStatusMap
+} from './utils/gameUtils';
 import {
   calculatePathProgressStats,
   filterLearningPathsByChip,
@@ -212,6 +219,7 @@ function BossChallenge({
   completedBosses,
   onSubmit,
   hasPendingSubmission,
+  existingSubmission = null,
   activeBoss,
   classSubmissions = [],
   classStudents = [],
@@ -226,6 +234,11 @@ function BossChallenge({
   const defaultBoss = BOSS_CHALLENGES[weekOfYear % BOSS_CHALLENGES.length];
   const currentBoss = activeBoss || defaultBoss;
   const isCompleted = completedBosses.includes(currentBoss.id);
+  const isRejected = !isCompleted && !hasPendingSubmission && existingSubmission?.status === 'rejected';
+  const squadTeammates = getSquadTeammatesFromSubmission(existingSubmission, currentUserId, classStudents);
+  const submittedByTeammate = Boolean(
+    existingSubmission && currentUserId && existingSubmission.studentId && existingSubmission.studentId !== currentUserId
+  );
 
   // Calculate Shared Club Weekly Boss HP from approved class submissions since Monday 7:00am
   const bossTotalHp = Number(currentBoss.totalHP) || 1000;
@@ -306,6 +319,10 @@ function BossChallenge({
           ) : hasPendingSubmission ? (
             <span className="text-blue-700 font-bold flex items-center gap-1 dark:text-blue-400">
               <Clock className="w-5 h-5" aria-hidden="true" /> Pending
+            </span>
+          ) : isRejected ? (
+            <span className="text-rose-700 font-bold flex items-center gap-1 dark:text-rose-400">
+              <RotateCcw className="w-5 h-5" aria-hidden="true" /> Needs Revision
             </span>
           ) : (
             <span className="text-yellow-800 font-bold dark:text-yellow-400">+{currentBoss.reward} XP</span>
@@ -403,18 +420,57 @@ function BossChallenge({
                   </p>
                 </div>
 
+                {isRejected && (
+                  <div className="bg-rose-50 border border-rose-500/50 p-4 rounded-xl mb-6 text-xs shadow-sm dark:bg-rose-950/60">
+                    <div className="flex items-center gap-1.5 text-rose-700 font-bold mb-1 dark:text-rose-300">
+                      <RotateCcw className="w-4 h-4 text-rose-700 dark:text-rose-400" />
+                      <span className="uppercase tracking-wider">Teacher Revision Request:</span>
+                    </div>
+                    {existingSubmission.teacherFeedback ? (
+                      <p className="text-rose-800 font-medium italic bg-rose-50 p-3 rounded-lg border border-rose-200 text-sm leading-relaxed whitespace-pre-wrap dark:text-rose-100 dark:bg-rose-900/40 dark:border-rose-800/80">
+                        &ldquo;{existingSubmission.teacherFeedback}&rdquo;
+                      </p>
+                    ) : (
+                      <p className="text-rose-800 italic dark:text-rose-200">
+                        Teacher requested revision for this boss challenge. Any tagged squad member can resubmit!
+                      </p>
+                    )}
+                    {(submittedByTeammate || squadTeammates.length > 0) && (
+                      <p className="text-[11px] text-rose-700 font-semibold mt-2 dark:text-rose-300">
+                        🤝 Co-Op Squad ({submittedByTeammate ? `Submitted by ${existingSubmission.playerName}` : 'With ' + squadTeammates.map(t => t.name).join(', ')}) — any teammate can resubmit.
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {!isCompleted && !hasPendingSubmission && (
                   <button
                     onClick={() => setShowSubmitForm(true)}
-                    className="w-full py-3 bg-red-600 hover:bg-red-500 text-white font-bold rounded-xl transition-colors"
+                    className={`w-full py-3 font-bold rounded-xl transition-colors flex items-center justify-center gap-2 ${
+                      isRejected
+                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-900'
+                        : 'bg-red-600 hover:bg-red-500 text-white'
+                    }`}
                   >
-                    Submit My Work
+                    {isRejected ? (
+                      <>
+                        <RotateCcw className="w-5 h-5" aria-hidden="true" /> Resubmit Revised Work
+                      </>
+                    ) : (
+                      'Submit My Work'
+                    )}
                   </button>
                 )}
                 {hasPendingSubmission && (
-                  <div className="text-center text-blue-700 font-bold py-3 dark:text-blue-400" role="status">
+                  <div className="text-center text-blue-700 font-bold py-3 bg-blue-50 border border-blue-500/30 rounded-xl px-3 dark:text-blue-400 dark:bg-blue-950/40" role="status">
                     <Clock className="w-6 h-6 inline mr-2" aria-hidden="true" />
                     Waiting for teacher approval...
+                    {(submittedByTeammate || squadTeammates.length > 0) && (
+                      <p className="text-xs font-medium mt-1 text-blue-700/90 dark:text-blue-300">
+                        🤝 Co-Op Squad{submittedByTeammate && existingSubmission?.playerName ? ` submitted by ${existingSubmission.playerName}` : ''}
+                        {squadTeammates.length > 0 ? ` with ${squadTeammates.map(t => t.name).join(', ')}` : ''}
+                      </p>
+                    )}
                   </div>
                 )}
                 {isCompleted && (
@@ -433,6 +489,10 @@ function BossChallenge({
                 classStudents={classStudents}
                 currentUserId={currentUserId}
                 currentGuild={currentGuild}
+                existingSubmission={existingSubmission}
+                classSubmissions={classSubmissions}
+                activityId={currentBoss.id}
+                isBoss={true}
               />
             )}
           </div>
@@ -476,7 +536,11 @@ function SubmissionForm({
   onCancel,
   classStudents = [],
   currentUserId = null,
-  currentGuild = null
+  currentGuild = null,
+  existingSubmission = null,
+  classSubmissions = [],
+  activityId = null,
+  isBoss = false
 }) {
   const [submissionType, setSubmissionType] = useState('link');
   const [linkValue, setLinkValue] = useState('');
@@ -487,7 +551,9 @@ function SubmissionForm({
   const [note, setNote] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [showDirections, setShowDirections] = useState(true);
-  const [selectedCollaborators, setSelectedCollaborators] = useState([]);
+  const [selectedCollaborators, setSelectedCollaborators] = useState(() =>
+    getSquadTeammatesFromSubmission(existingSubmission, currentUserId, classStudents)
+  );
   const [showCoOpPicker, setShowCoOpPicker] = useState(false);
 
   // Camera capture states (Photo)
@@ -743,6 +809,13 @@ function SubmissionForm({
   };
 
   // Eligible teammates for Co-Op tagging (prioritize same guild first)
+  const blockedTeammateMap = getBlockedTeammateStatusMap(
+    classSubmissions,
+    activityId || task?.id,
+    isBoss,
+    classStudents
+  );
+
   const eligibleClassmates = (classStudents || [])
     .filter(s => s && s.id && s.id !== currentUserId)
     .sort((a, b) => {
@@ -753,6 +826,11 @@ function SubmissionForm({
     });
 
   const toggleCollaborator = (student) => {
+    const isAlreadySelected = selectedCollaborators.some(c => c.id === student.id);
+    const blockedStatus = blockedTeammateMap[student.id];
+    if (!isAlreadySelected && blockedStatus) {
+      return;
+    }
     setSelectedCollaborators(prev => {
       const exists = prev.some(c => c.id === student.id);
       if (exists) return prev.filter(c => c.id !== student.id);
@@ -1275,49 +1353,72 @@ function SubmissionForm({
           </div>
 
           {selectedCollaborators.length > 0 && !showCoOpPicker && (
-            <div className="flex flex-wrap gap-1.5 mt-2">
-              {selectedCollaborators.map(c => (
-                <span key={c.id} className="inline-flex items-center gap-1 text-xs bg-indigo-100 border border-indigo-400/50 text-indigo-800 px-2.5 py-0.5 rounded-full font-semibold dark:bg-indigo-600/40 dark:text-indigo-100">
-                  🤝 {c.name}
-                  <button
-                    type="button"
-                    onClick={() => toggleCollaborator(c)}
-                    className="hover:text-rose-700 ml-1 dark:hover:text-rose-300"
-                    aria-label={`Remove ${c.name}`}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
+            <div className="mt-2 space-y-1.5">
+              {existingSubmission?.status === 'rejected' && (
+                <p className="text-[11px] text-indigo-700 font-medium dark:text-indigo-300">
+                  Co-Op squad preserved — any teammate can resubmit, and approval completes this activity for everyone.
+                </p>
+              )}
+              <div className="flex flex-wrap gap-1.5">
+                {selectedCollaborators.map(c => (
+                  <span key={c.id} className="inline-flex items-center gap-1 text-xs bg-indigo-100 border border-indigo-400/50 text-indigo-800 px-2.5 py-0.5 rounded-full font-semibold dark:bg-indigo-600/40 dark:text-indigo-100">
+                    🤝 {c.name}
+                    <button
+                      type="button"
+                      onClick={() => toggleCollaborator(c)}
+                      className="hover:text-rose-700 ml-1 dark:hover:text-rose-300"
+                      aria-label={`Remove ${c.name}`}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
             </div>
           )}
 
           {showCoOpPicker && (
             <div className="mt-2.5 pt-2.5 border-t border-indigo-500/30">
               <p className="text-[11px] text-indigo-700 mb-2 dark:text-indigo-300">
-                Select up to 4 teammates who worked on this build with you. When your teacher approves, everyone tagged earns the XP!
+                Select up to 4 teammates who worked on this build with you. While pending review, all tagged teammates share this submission until your teacher approves or sends it back!
               </p>
               <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto pr-1">
                 {eligibleClassmates.map(student => {
                   const isSelected = selectedCollaborators.some(c => c.id === student.id);
                   const isGuildmate = currentGuild && student.guild === currentGuild;
+                  const blockedStatus = blockedTeammateMap[student.id];
+                  const isDisabled = Boolean(blockedStatus && !isSelected);
                   return (
                     <button
                       key={student.id}
                       type="button"
+                      disabled={isDisabled}
                       onClick={() => toggleCollaborator(student)}
                       className={`text-left px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-between transition-colors border ${
                         isSelected
                           ? 'bg-indigo-600 text-white border-indigo-400'
+                          : isDisabled
+                          ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-70 dark:bg-slate-900/60 dark:text-slate-500 dark:border-slate-700/60'
                           : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-500/60 dark:bg-slate-800/80 dark:text-slate-300 dark:border-slate-700'
                       }`}
                     >
                       <span className="truncate">{student.name}</span>
-                      {isGuildmate && (
-                        <span className="text-[9px] uppercase font-bold px-1.5 py-0.5 rounded bg-yellow-100 text-yellow-800 ml-1 flex-shrink-0 dark:bg-yellow-500/20 dark:text-yellow-300">
-                          Guild
-                        </span>
-                      )}
+                      <span className="flex items-center gap-1 ml-1 flex-shrink-0">
+                        {blockedStatus && (
+                          <span className={`text-[9px] uppercase font-bold px-1.5 py-0.5 rounded ${
+                            blockedStatus === 'pending'
+                              ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'
+                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                          }`}>
+                            {blockedStatus === 'pending' ? 'In Review' : 'Done'}
+                          </span>
+                        )}
+                        {isGuildmate && (
+                          <span className="text-[9px] uppercase font-bold px-1.5 py-0.5 rounded bg-yellow-100 text-yellow-800 dark:bg-yellow-500/20 dark:text-yellow-300">
+                            Guild
+                          </span>
+                        )}
+                      </span>
                     </button>
                   );
                 })}
@@ -1361,7 +1462,7 @@ function SubmissionForm({
 // Shared component from FileViewer.jsx is used now
 
 // ============== MY SUBMISSIONS ==============
-function MySubmissions({ submissions = [], onClose, onReviseActivity }) {
+function MySubmissions({ submissions = [], currentUserId = null, onClose, onReviseActivity }) {
   const [filter, setFilter] = useState('all'); // 'all', 'rejected', 'pending', 'approved'
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -1500,6 +1601,8 @@ function MySubmissions({ submissions = [], onClose, onReviseActivity }) {
               const isRejected = sub.status === 'rejected';
               const isApproved = sub.status === 'approved';
               const isPending = sub.status === 'pending';
+              const isCoOp = (sub.collaborators && sub.collaborators.length > 0) || (sub.collaboratorIds && sub.collaboratorIds.length > 0);
+              const submittedByTeammate = Boolean(currentUserId && sub.studentId && sub.studentId !== currentUserId);
 
               return (
                 <div
@@ -1523,6 +1626,11 @@ function MySubmissions({ submissions = [], onClose, onReviseActivity }) {
                         <span className="text-xs font-bold text-yellow-800 bg-yellow-100 px-2 py-0.5 rounded border border-yellow-500/30 dark:text-yellow-400 dark:bg-yellow-500/10">
                           +{sub.xp || 100} XP
                         </span>
+                        {(isCoOp || submittedByTeammate) && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-300 dark:bg-indigo-950 dark:text-indigo-200 dark:border-indigo-700">
+                            🤝 Co-Op Squad{submittedByTeammate && sub.playerName ? ` • Submitted by ${sub.playerName}` : ''}
+                          </span>
+                        )}
                       </div>
                       <h4 className="font-bold text-base text-slate-900 dark:text-white">{sub.activityTitle || 'Untitled Activity'}</h4>
                       <p className="text-xs text-slate-600 mt-0.5 dark:text-slate-400">
@@ -2380,6 +2488,7 @@ function InstructionModal({
   isPending,
   isCompleted,
   existingSubmission,
+  classSubmissions = [],
   classStudents = [],
   currentUserId = null,
   currentGuild = null
@@ -2396,7 +2505,11 @@ function InstructionModal({
     onClose();
   };
 
-  const isRejected = existingSubmission?.status === 'rejected' && !isCompleted;
+  const isRejected = existingSubmission?.status === 'rejected' && !isCompleted && !isPending;
+  const squadTeammates = getSquadTeammatesFromSubmission(existingSubmission, currentUserId, classStudents);
+  const submittedByTeammate = Boolean(
+    existingSubmission && currentUserId && existingSubmission.studentId && existingSubmission.studentId !== currentUserId
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm dark:bg-slate-900/80" role="dialog" aria-modal="true" aria-labelledby="instruction-dialog-title" onKeyDown={(e) => e.key === 'Escape' && onClose()}>
@@ -2435,6 +2548,11 @@ function InstructionModal({
                   <span className="text-[10px] text-slate-600 block mt-2 dark:text-slate-400">
                     Reviewed: {new Date(existingSubmission.reviewedAt).toLocaleString()}
                   </span>
+                )}
+                {(submittedByTeammate || squadTeammates.length > 0) && (
+                  <p className="text-[11px] text-rose-700 font-semibold mt-2 dark:text-rose-300">
+                    🤝 Co-Op Squad ({submittedByTeammate ? `Submitted by ${existingSubmission.playerName}` : 'With ' + squadTeammates.map(t => t.name).join(', ')}) — any teammate can resubmit.
+                  </p>
                 )}
               </div>
             )}
@@ -2483,9 +2601,15 @@ function InstructionModal({
                 )}
               </div>
             ) : isPending ? (
-              <div className="text-center text-blue-700 font-bold py-3 bg-blue-50 border border-blue-600/40 rounded-xl dark:text-blue-400 dark:bg-blue-950/40" role="status">
+              <div className="text-center text-blue-700 font-bold py-3 px-3 bg-blue-50 border border-blue-600/40 rounded-xl dark:text-blue-400 dark:bg-blue-950/40" role="status">
                 <Clock className="w-6 h-6 inline mr-2 text-blue-700 dark:text-blue-400" aria-hidden="true" />
                 Waiting for teacher approval...
+                {(submittedByTeammate || squadTeammates.length > 0) && (
+                  <p className="text-xs font-medium mt-1 text-blue-700/90 dark:text-blue-300">
+                    🤝 Co-Op Squad{submittedByTeammate && existingSubmission?.playerName ? ` submitted by ${existingSubmission.playerName}` : ''}
+                    {squadTeammates.length > 0 ? ` with ${squadTeammates.map(t => t.name).join(', ')}` : ''}
+                  </p>
+                )}
               </div>
             ) : isRejected ? (
               <button
@@ -2512,6 +2636,10 @@ function InstructionModal({
             classStudents={classStudents}
             currentUserId={currentUserId}
             currentGuild={currentGuild}
+            existingSubmission={existingSubmission}
+            classSubmissions={classSubmissions}
+            activityId={activity.id}
+            isBoss={false}
           />
         )}
       </div>
@@ -2641,13 +2769,14 @@ function GameContent({ emulatedClassId } = {}) {
   }, [refreshClassData]);
 
   // Helper to extract submission status safely (filtering approved/rejected board state by lastActivityReset)
+  const resolvedSubmissions = resolveSupersededRejections(submissions);
   const activeCycleSubmissions = getActiveCycleSubmissions(submissions, gameState.lastActivityReset);
   const pendingActivities = activeCycleSubmissions.filter(s => s.status === 'pending' && !s.isBoss).map(s => s.activityId);
   const approvedActivities = activeCycleSubmissions.filter(s => s.status === 'approved' && !s.isBoss).map(s => s.activityId);
   const rejectedActivities = activeCycleSubmissions.filter(s => s.status === 'rejected' && !s.isBoss).map(s => s.activityId);
-  const pendingBossIds = submissions ? submissions.filter(s => s.status === 'pending' && s.isBoss).map(s => s.activityId) : [];
-  const myPendingCount = submissions ? submissions.filter(s => s.status === 'pending').length : 0;
-  const myRejectedCount = submissions ? submissions.filter(s => s.status === 'rejected').length : 0;
+  const pendingBossIds = activeCycleSubmissions.filter(s => s.status === 'pending' && s.isBoss).map(s => s.activityId);
+  const myPendingCount = resolvedSubmissions.filter(s => s.status === 'pending').length;
+  const myRejectedCount = resolvedSubmissions.filter(s => s.status === 'rejected').length;
 
   const handleSelect = (pathId, activity) => {
     setSelectedPath(prev => ({ ...prev, [pathId]: activity.id }));
@@ -2663,12 +2792,15 @@ function GameContent({ emulatedClassId } = {}) {
     return submitBossChallenge(boss, submissionData);
   };
 
-  // Check for current boss pending status
+  // Check for current boss pending/revision status
   const today = new Date();
   const weekOfYear = Math.floor((today - new Date(today.getFullYear(), 0, 0)) / 604800000);
   const defaultBoss = BOSS_CHALLENGES[weekOfYear % BOSS_CHALLENGES.length];
   const currentBoss = activeBoss || defaultBoss;
   const hasPendingBoss = pendingBossIds.includes(currentBoss.id);
+  const existingBossSubmission = activeCycleSubmissions
+    .filter(s => s.activityId === currentBoss.id && s.isBoss)
+    .sort((a, b) => new Date(b.reviewedAt || b.submittedAt || 0) - new Date(a.reviewedAt || a.submittedAt || 0))[0] || null;
 
 
   return (
@@ -2815,6 +2947,7 @@ function GameContent({ emulatedClassId } = {}) {
           completedBosses={gameState.completedBossChallenges}
           onSubmit={handleSubmitBoss}
           hasPendingSubmission={hasPendingBoss}
+          existingSubmission={existingBossSubmission}
           activeBoss={currentBoss}
           classSubmissions={classSubmissions}
           classStudents={classStudents}
@@ -2965,8 +3098,9 @@ function GameContent({ emulatedClassId } = {}) {
           isPending={pendingActivities.includes(activeInstruction.id)}
           isCompleted={gameState.completedActivities.includes(activeInstruction.id) || approvedActivities.includes(activeInstruction.id)}
           existingSubmission={activeCycleSubmissions
-            .filter(s => s.activityId === activeInstruction.id)
+            .filter(s => s.activityId === activeInstruction.id && !s.isBoss)
             .sort((a, b) => new Date(b.reviewedAt || b.submittedAt || 0) - new Date(a.reviewedAt || a.submittedAt || 0))[0] || null}
+          classSubmissions={classSubmissions}
           classStudents={classStudents}
           currentUserId={user?.id}
           currentGuild={gameState.guild}
@@ -2986,7 +3120,8 @@ function GameContent({ emulatedClassId } = {}) {
       {showAvatarBuilder && <AvatarBuilder gameState={gameState} getCurrentLevel={getCurrentLevel} onBuy={buyAvatarItem} onRefundCoins={refundCoins} onRefundAvatarItem={refundAvatarItem} onEquip={equipAvatarItem} onClose={() => setShowAvatarBuilder(false)} onSetName={setPlayerName} classId={effectiveClassId} userId={user?.id} />}
       {showMySubmissions && (
         <MySubmissions
-          submissions={submissions}
+          submissions={resolvedSubmissions}
+          currentUserId={user?.id}
           onClose={() => setShowMySubmissions(false)}
           onReviseActivity={(activityId, pathId) => {
             setShowMySubmissions(false);

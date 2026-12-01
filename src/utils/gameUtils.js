@@ -444,19 +444,63 @@ export function isSubmissionAfterReset(submission, lastActivityReset) {
 }
 
 /**
+ * Returns submissions with any rejected submission removed when a newer/active
+ * pending or approved submission exists for the same activity/boss key.
+ * @param {Array} submissions
+ * @returns {Array}
+ */
+export function resolveSupersededRejections(submissions = []) {
+  if (!Array.isArray(submissions)) return [];
+  const keyOf = (s) => `${Boolean(s.isBoss) ? 'boss' : 'act'}:${s.activityId || ''}`;
+  const timeOf = (s) => {
+    const t = new Date(s?.reviewedAt || s?.submittedAt || 0).getTime();
+    return Number.isNaN(t) ? 0 : t;
+  };
+
+  const pendingKeys = new Set();
+  const latestApprovedTimeByKey = new Map();
+  submissions.forEach(s => {
+    if (!s || !s.activityId) return;
+    const k = keyOf(s);
+    if (s.status === 'pending') {
+      pendingKeys.add(k);
+    } else if (s.status === 'approved') {
+      const t = timeOf(s);
+      const prev = latestApprovedTimeByKey.get(k);
+      if (prev === undefined || t >= prev) {
+        latestApprovedTimeByKey.set(k, t);
+      }
+    }
+  });
+
+  return submissions.filter(s => {
+    if (!s) return false;
+    if (s.status !== 'rejected' || !s.activityId) return true;
+    const k = keyOf(s);
+    if (pendingKeys.has(k)) return false;
+    if (latestApprovedTimeByKey.has(k) && latestApprovedTimeByKey.get(k) >= timeOf(s)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
  * Returns submissions belonging to the student's current activity cycle (since lastActivityReset),
- * keeping any still-pending submissions and filtering out pre-reset approved/rejected cards.
+ * keeping any still-pending submissions and filtering out pre-reset approved/rejected cards
+ * as well as rejected submissions superseded by a pending or approved resubmission.
  * @param {Array} submissions
  * @param {string|null|undefined} lastActivityReset
  * @returns {Array}
  */
 export function getActiveCycleSubmissions(submissions = [], lastActivityReset = null) {
   if (!Array.isArray(submissions)) return [];
-  return submissions.filter(s => {
+  const active = submissions.filter(s => {
     if (!s) return false;
     if (s.status === 'pending') return true;
     return isSubmissionAfterReset(s, lastActivityReset);
   });
+  return resolveSupersededRejections(active);
 }
 
 /**
@@ -747,6 +791,180 @@ export function computeCoalitionStandings(coalitions, activeGuilds = [], guildSt
   });
 
   return standings;
+}
+
+/**
+ * Checks whether a student is the submitter or a tagged collaborator on a submission.
+ *
+ * @param {Object} sub - Submission document
+ * @param {string} studentId - Student ID
+ * @returns {boolean}
+ */
+export function isStudentInSubmission(sub, studentId) {
+  if (!sub || !studentId) return false;
+  if (sub.studentId === studentId) return true;
+  if (Array.isArray(sub.collaboratorIds) && sub.collaboratorIds.includes(studentId)) return true;
+  if (Array.isArray(sub.collaborators)) {
+    return sub.collaborators.some(c => (typeof c === 'string' ? c : c?.id) === studentId);
+  }
+  return false;
+}
+
+/**
+ * Merges a student's own submissions with class submissions where they were tagged as a
+ * Co-Op collaborator, deduplicating parent submissions once an approved isCoOpCopy exists.
+ *
+ * @param {Array} ownSubs - Submissions authored/copied for studentId
+ * @param {Array} classSubs - All class submissions
+ * @param {string} studentId - Current student ID
+ * @returns {Array} Merged submissions visible to studentId
+ */
+export function mergeTaggedCoOpSubmissions(ownSubs = [], classSubs = [], studentId) {
+  const safeOwn = Array.isArray(ownSubs) ? ownSubs.filter(Boolean) : [];
+  const safeClass = Array.isArray(classSubs) ? classSubs.filter(Boolean) : [];
+  if (!studentId) return safeOwn;
+
+  const merged = [];
+  const seenIds = new Set();
+  const ownParentIds = new Set();
+
+  for (const s of safeOwn) {
+    if (s.id && seenIds.has(s.id)) continue;
+    if (s.id) seenIds.add(s.id);
+    if (s.parentSubmissionId) ownParentIds.add(s.parentSubmissionId);
+    merged.push(s);
+  }
+
+  for (const s of safeClass) {
+    if (s.id && seenIds.has(s.id)) continue;
+    if (!isStudentInSubmission(s, studentId)) continue;
+    // Do not adopt another student's isCoOpCopy or a parent submission whose own copy exists
+    if (s.studentId !== studentId) {
+      if (s.isCoOpCopy) continue;
+      if (s.id && ownParentIds.has(s.id)) continue;
+    }
+    if (s.id) seenIds.add(s.id);
+    merged.push(s);
+  }
+
+  return merged;
+}
+
+/**
+ * Extracts the Co-Op squad teammates from an existing (e.g., rejected) submission so
+ * ANY squad member who clicks Resubmit keeps the same squad pre-tagged automatically.
+ *
+ * @param {Object|null} submission - Existing submission (e.g., rejected Co-Op submission)
+ * @param {string} currentUserId - Resubmitting student's ID (excluded from collaborators list)
+ * @param {Array} [classStudents=[]] - Roster to enrich student names/guilds
+ * @returns {Array<{ id: string, name: string, guild: string|null }>}
+ */
+export function getSquadTeammatesFromSubmission(submission, currentUserId, classStudents = []) {
+  if (!submission) return [];
+  const studentById = new Map();
+  (classStudents || []).forEach(s => {
+    if (s?.id) studentById.set(s.id, s);
+  });
+
+  const result = [];
+  const seen = new Set();
+  const addId = (id, fallbackName = 'Teammate', fallbackGuild = null) => {
+    if (!id || id === currentUserId || seen.has(id)) return;
+    seen.add(id);
+    const rosterStudent = studentById.get(id);
+    result.push({
+      id,
+      name: rosterStudent?.name || fallbackName || 'Teammate',
+      guild: rosterStudent?.guild ?? fallbackGuild ?? null,
+    });
+  };
+
+  if (submission.studentId && submission.studentId !== currentUserId) {
+    addId(submission.studentId, submission.playerName || 'Teammate');
+  }
+
+  if (Array.isArray(submission.collaborators)) {
+    submission.collaborators.forEach(c => {
+      const cId = typeof c === 'string' ? c : c?.id;
+      const cName = typeof c === 'object' ? c?.name : undefined;
+      const cGuild = typeof c === 'object' ? c?.guild : null;
+      addId(cId, cName, cGuild);
+    });
+  }
+
+  if (Array.isArray(submission.collaboratorIds)) {
+    submission.collaboratorIds.forEach(cId => addId(cId));
+  }
+
+  return result;
+}
+
+/**
+ * Returns a map of { [studentId]: 'pending' | 'completed' } for classmates who already
+ * have an active pending submission or completed the given activity in their current cycle
+ * (including via Co-Op collaborator tags).
+ *
+ * @param {Array} classSubmissions
+ * @param {string} activityId
+ * @param {boolean} [isBoss=false]
+ * @param {Array} [classStudents=[]]
+ * @returns {Record<string, 'pending'|'completed'>}
+ */
+export function getBlockedTeammateStatusMap(classSubmissions = [], activityId, isBoss = false, classStudents = []) {
+  const blocked = {};
+  if (!activityId) return blocked;
+
+  const studentById = new Map();
+  (classStudents || []).forEach(s => {
+    if (s?.id) studentById.set(s.id, s);
+  });
+
+  // Check student.completedActivities for regular activities
+  if (!isBoss) {
+    (classStudents || []).forEach(s => {
+      if (s?.id && Array.isArray(s.completedActivities) && s.completedActivities.includes(activityId)) {
+        blocked[s.id] = 'completed';
+      }
+    });
+  } else {
+    (classStudents || []).forEach(s => {
+      if (s?.id && Array.isArray(s.completedBossChallenges) && s.completedBossChallenges.includes(activityId)) {
+        blocked[s.id] = 'completed';
+      }
+    });
+  }
+
+  (classSubmissions || []).forEach(sub => {
+    if (!sub || sub.activityId !== activityId || Boolean(sub.isBoss) !== Boolean(isBoss)) return;
+    if (sub.status !== 'pending' && sub.status !== 'approved') return;
+
+    const participantIds = new Set();
+    if (sub.studentId) participantIds.add(sub.studentId);
+    if (Array.isArray(sub.collaboratorIds)) {
+      sub.collaboratorIds.forEach(id => id && participantIds.add(id));
+    }
+    if (Array.isArray(sub.collaborators)) {
+      sub.collaborators.forEach(c => {
+        const id = typeof c === 'string' ? c : c?.id;
+        if (id) participantIds.add(id);
+      });
+    }
+
+    participantIds.forEach(pid => {
+      if (sub.status === 'pending') {
+        if (blocked[pid] !== 'completed') {
+          blocked[pid] = 'pending';
+        }
+      } else if (sub.status === 'approved') {
+        const stu = studentById.get(pid);
+        if (!stu || isSubmissionAfterReset(sub, stu.lastActivityReset)) {
+          blocked[pid] = 'completed';
+        }
+      }
+    });
+  });
+
+  return blocked;
 }
 
 

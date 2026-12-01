@@ -16,7 +16,8 @@ const suites = [
   './theme.test.js',
   './guildStoreRewards.test.js',
   './xpAndActivityReset.test.js',
-  './guildCoalitions.test.js'
+  './guildCoalitions.test.js',
+  './coOpSubmissions.test.js'
 ];
 
 try {

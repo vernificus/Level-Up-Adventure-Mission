@@ -15,7 +15,8 @@ import {
   areValuesEqual,
   isSubmissionAfterReset,
   mergeServerStudentIntoLocal,
-  applyAvatarItemRefund
+  applyAvatarItemRefund,
+  mergeTaggedCoOpSubmissions
 } from '../utils/gameUtils.js';
 
 export const getDefaultState = () => ({
@@ -77,6 +78,7 @@ export function useGameState(overrideClassId) {
   const dataLoadedRef = useRef(false);
   const processedSubmissionIds = useRef(new Set());
   const submissionsRef = useRef([]);
+  const classSubmissionsRef = useRef([]);
   const lastSeenServerRef = useRef(null);
   const lastSyncedStateRef = useRef(null);
   const callbacksRef = useRef({ checkDailyQuestMatch: null, checkAchievements: null });
@@ -117,7 +119,10 @@ export function useGameState(overrideClassId) {
         backend.getSubmissions(effectiveClassId).catch(() => []),
       ]);
       if (Array.isArray(rosterList)) setClassStudents(rosterList);
-      if (Array.isArray(allClassSubs)) setClassSubmissions(allClassSubs);
+      if (Array.isArray(allClassSubs)) {
+        classSubmissionsRef.current = allClassSubs;
+        setClassSubmissions(allClassSubs);
+      }
       if (!classDoc) return;
 
       if (classDoc.allowStudentGuildSelect !== undefined) {
@@ -157,8 +162,16 @@ export function useGameState(overrideClassId) {
       }
       const autoResetEnabled = classDoc ? classDoc.autoResetWeekly !== false : true;
 
-      // Fetch student submissions right away
-      const subs = (await backend.getStudentSubmissions(user.id)) || [];
+      // Fetch student's own submissions and class submissions (to include Co-Op squad submissions tagging this student)
+      const [ownSubs, allClassSubs] = await Promise.all([
+        backend.getStudentSubmissions(user.id),
+        effectiveClassId ? backend.getSubmissions(effectiveClassId).catch(() => []) : Promise.resolve([])
+      ]);
+      if (Array.isArray(allClassSubs)) {
+        classSubmissionsRef.current = allClassSubs;
+        setClassSubmissions(allClassSubs);
+      }
+      const subs = mergeTaggedCoOpSubmissions(ownSubs || [], allClassSubs || [], user.id);
       submissionsRef.current = subs;
       setSubmissions(subs);
 
@@ -207,8 +220,8 @@ export function useGameState(overrideClassId) {
         ]));
         gameData.completedBossChallenges = mergedBosses;
 
-        // Tally all approved submissions XP (including any flagged xpSyncFailed)
-        const allApprovedSubs = subs.filter(s => s.status === 'approved');
+        // Tally student's own approved submissions XP (including any flagged xpSyncFailed)
+        const allApprovedSubs = subs.filter(s => s.status === 'approved' && (!s.studentId || s.studentId === user.id));
         const approvedXpTotal = allApprovedSubs.reduce(
           (sum, s) => sum + (Number(s.xpAwarded) || Number(s.xp) || (s.isBoss ? 300 : 100)),
           0
@@ -244,7 +257,7 @@ export function useGameState(overrideClassId) {
         gameData.totalActivitiesCompleted = expectedTotalActivities;
 
         // Populate processedSubmissionIds with all currently approved subs so they don't double-trigger
-        allApprovedSubs.forEach(s => {
+        subs.filter(s => s.status === 'approved').forEach(s => {
           if (s.id) processedSubmissionIds.current.add(s.id);
         });
 
@@ -447,9 +460,10 @@ export function useGameState(overrideClassId) {
   const submitActivity = useCallback(async (activity, pathId, submissionData) => {
     if (!user || user.role !== 'student') return;
 
-    // Check if already has pending submission for this activity
-    const existingPending = submissions.find(
-      s => s.activityId === activity.id && s.status === 'pending'
+    // Check if already has pending submission for this activity (own or tagged Co-Op)
+    const activeSubs = submissionsRef.current.length > 0 ? submissionsRef.current : submissions;
+    const existingPending = activeSubs.find(
+      s => s.activityId === activity.id && !s.isBoss && s.status === 'pending'
     );
     if (existingPending) {
       console.log('Already has pending submission for this activity');
@@ -480,7 +494,9 @@ export function useGameState(overrideClassId) {
       const nextSubs = [...submissionsRef.current, newSubmission];
       submissionsRef.current = nextSubs;
       setSubmissions(nextSubs);
-      setClassSubmissions(prev => [...prev, newSubmission]);
+      const nextClassSubs = [...classSubmissionsRef.current, newSubmission];
+      classSubmissionsRef.current = nextClassSubs;
+      setClassSubmissions(nextClassSubs);
       return newSubmission;
     } catch (err) {
       console.error('submitActivity error in useGameState:', err);
@@ -492,7 +508,8 @@ export function useGameState(overrideClassId) {
   const submitBossChallenge = useCallback(async (boss, submissionData) => {
     if (!user || user.role !== 'student') return;
 
-    const existingPending = submissions.find(
+    const activeSubs = submissionsRef.current.length > 0 ? submissionsRef.current : submissions;
+    const existingPending = activeSubs.find(
       s => s.activityId === boss.id && s.status === 'pending' && s.isBoss
     );
     if (existingPending) {
@@ -524,7 +541,9 @@ export function useGameState(overrideClassId) {
       const nextSubs = [...submissionsRef.current, newSubmission];
       submissionsRef.current = nextSubs;
       setSubmissions(nextSubs);
-      setClassSubmissions(prev => [...prev, newSubmission]);
+      const nextClassSubs = [...classSubmissionsRef.current, newSubmission];
+      classSubmissionsRef.current = nextClassSubs;
+      setClassSubmissions(nextClassSubs);
       return newSubmission;
     } catch (err) {
       console.error('submitBossChallenge error in useGameState:', err);
@@ -538,14 +557,19 @@ export function useGameState(overrideClassId) {
       const interval = setInterval(async () => {
         if (!dataLoadedRef.current) return;
         try {
-          const [subs, allClassSubs, freshStudent] = await Promise.all([
+          const [ownSubs, allClassSubs, freshStudent] = await Promise.all([
             backend.getStudentSubmissions(user.id),
             effectiveClassId ? backend.getSubmissions(effectiveClassId).catch(() => null) : Promise.resolve(null),
             backend.getStudent(user.id).catch(() => null),
           ]);
+          const resolvedClassSubs = Array.isArray(allClassSubs) ? allClassSubs : classSubmissionsRef.current;
           if (Array.isArray(allClassSubs)) {
+            classSubmissionsRef.current = allClassSubs;
             setClassSubmissions(allClassSubs);
           }
+          const subs = Array.isArray(ownSubs)
+            ? mergeTaggedCoOpSubmissions(ownSubs, resolvedClassSubs, user.id)
+            : ownSubs;
 
           const currentSubs = submissionsRef.current || [];
           let newlyApproved = [];
@@ -553,15 +577,17 @@ export function useGameState(overrideClassId) {
 
           if (Array.isArray(subs)) {
             subs.forEach(serverSub => {
+              const isOwnSubmissionRecord = !serverSub.studentId || serverSub.studentId === user.id;
               const localSub = currentSubs.find(s => s.id === serverSub.id);
               if (
+                isOwnSubmissionRecord &&
                 serverSub.status === 'approved' &&
                 !processedSubmissionIds.current.has(serverSub.id) &&
                 (!localSub || localSub.status !== 'approved')
               ) {
                 newlyApproved.push(serverSub);
                 processedSubmissionIds.current.add(serverSub.id);
-              } else if (serverSub.status !== 'approved' && localSub && localSub.status === 'approved') {
+              } else if (isOwnSubmissionRecord && serverSub.status !== 'approved' && localSub && localSub.status === 'approved') {
                 newlyRevoked.push(serverSub);
                 processedSubmissionIds.current.delete(serverSub.id);
               }

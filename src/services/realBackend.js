@@ -23,7 +23,7 @@ import {
 import { auth, db, storage } from "./firebase";
 import { ref as storageRef, uploadString, uploadBytes, getDownloadURL, deleteObject } from "firebase/storage";
 import { LEVELS, GUILDS, DEFAULT_10_GUILDS, DEFAULT_15_GUILDS, DEFAULT_STEM_SUPPLIES, GUILD_LEVELS, GUILD_CHALLENGES, BOSS_CHALLENGES, DEFAULT_PATHS, PATH_COLORS, getGuildLevelInfo, getHighFiveCooldownStatus } from "../data/gameData";
-import { calculateLevelAndBonusCoins, calculatePathMastersProgress, isSubmissionAfterReset } from "../utils/gameUtils.js";
+import { calculateLevelAndBonusCoins, calculatePathMastersProgress, isSubmissionAfterReset, isStudentInSubmission } from "../utils/gameUtils.js";
 import {
   generateStoragePath,
   isMediaPayload,
@@ -881,6 +881,32 @@ export const realBackend = {
 
   async createSubmission(studentId, classId, submissionData) {
     try {
+      const normalizedCollabs = Array.isArray(submissionData.collaborators) ? submissionData.collaborators : [];
+      const collaboratorIds = Array.from(new Set(
+        normalizedCollabs
+          .map(c => (typeof c === 'string' ? c : c?.id))
+          .filter(id => Boolean(id) && id !== studentId)
+      ));
+      const allParticipants = [studentId, ...collaboratorIds].filter(Boolean);
+
+      // Guard against duplicate submissions while any squad member already has a pending submission for this activity
+      if (classId && submissionData.activityId) {
+        const existingSnap = await getDocs(query(collection(db, "submissions"), where("classId", "==", classId)));
+        const duplicatePending = existingSnap.docs.find(d => {
+          const s = d.data();
+          if (s.activityId !== submissionData.activityId) return false;
+          if (Boolean(s.isBoss) !== Boolean(submissionData.isBoss)) return false;
+          if (s.status !== 'pending') return false;
+          return allParticipants.some(pid => isStudentInSubmission(s, pid));
+        });
+        if (duplicatePending) {
+          const dupData = duplicatePending.data();
+          throw new Error(
+            `This activity has already been submitted by ${dupData.playerName || 'a teammate'} and is waiting for teacher review.`
+          );
+        }
+      }
+
       let finalContent = submissionData.submissionContent || submissionData.content || '';
       let storagePath = submissionData.storagePath || null;
       let mediaUploaded = false;
@@ -933,6 +959,8 @@ export const realBackend = {
         studentId,
         classId,
         ...submissionData,
+        collaborators: normalizedCollabs,
+        collaboratorIds,
         submissionContent: finalContent,
         ...(storagePath ? { storagePath } : {}),
         mediaStoredInCloud: mediaUploaded,
@@ -1178,8 +1206,11 @@ export const realBackend = {
             subUpdates.xpSyncFailed = false;
 
             // 🤝 CO-OP / SQUAD SUBMISSIONS: Award XP & completion to tagged teammates
-            if (Array.isArray(subData.collaborators) && subData.collaborators.length > 0 && !subData.isCoOpCopy) {
-              for (const collab of subData.collaborators) {
+            const collabTargets = Array.isArray(subData.collaborators) && subData.collaborators.length > 0
+              ? subData.collaborators
+              : (Array.isArray(subData.collaboratorIds) ? subData.collaboratorIds.map(id => ({ id })) : []);
+            if (collabTargets.length > 0 && !subData.isCoOpCopy) {
+              for (const collab of collabTargets) {
                 const collabId = typeof collab === 'string' ? collab : collab?.id;
                 if (!collabId || collabId === subData.studentId) continue;
                 try {
